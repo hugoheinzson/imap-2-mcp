@@ -1,12 +1,14 @@
 """Read-only IMAP access built on IMAPClient.
 
 Mailboxes are always opened with ``readonly=True`` (EXAMINE, not SELECT), so
-flags such as \\Seen are not altered by reading or syncing. The single
-deliberate exceptions to "no writing IMAP commands" are the two draft
-operations: ``append_draft`` APPENDs a new message to the drafts folder, and
-``delete_draft`` removes one message — only if it is flagged ``\\Draft`` and
-lives in the drafts folder (STORE \\Deleted + UID EXPUNGE, nothing else).
-Everything else never modifies, moves or deletes messages.
+flags such as \\Seen are not altered by reading or syncing. The deliberate
+exceptions to "no writing IMAP commands" are the two draft operations —
+``append_draft`` APPENDs a new message to the drafts folder, and
+``delete_draft`` removes one message, only if it is flagged ``\\Draft`` and
+lives in the drafts folder (STORE \\Deleted + UID EXPUNGE, nothing else) —
+and ``move_message``, which moves one message to another folder (UID MOVE,
+or UID COPY + STORE \\Deleted + UID EXPUNGE). Nothing here ever deletes
+mail outside the drafts folder.
 """
 
 from __future__ import annotations
@@ -321,3 +323,129 @@ class ImapConnection:
         self.client.add_flags([uid], [b"\\Deleted"])
         self.client.expunge([uid])  # UID EXPUNGE (UIDPLUS)
         return summary
+
+    # --- moving -------------------------------------------------------------
+
+    def resolve_folder(self, spec: str) -> tuple[str, set[str]]:
+        """Resolve a folder given by exact name, case-insensitive name, or a
+        SPECIAL-USE flag such as ``\\Archive`` / ``\\Trash``.
+
+        Returns the server's folder name and its flags. Non-selectable
+        folders are refused.
+        """
+        wanted = spec.strip()
+        if not wanted:
+            raise ValueError("Folder must not be empty")
+        folders = [
+            (name, {f.decode() if isinstance(f, bytes) else f for f in flags})
+            for flags, _delim, name in self.client.list_folders()
+        ]
+        match = None
+        if wanted.startswith("\\"):
+            flag = wanted.lower()
+            match = next((f for f in folders if flag in {x.lower() for x in f[1]}), None)
+        if match is None:
+            match = next((f for f in folders if f[0] == wanted), None)
+        if match is None:
+            ci = [f for f in folders if f[0].lower() == wanted.lower()]
+            if len(ci) == 1:
+                match = ci[0]
+        if match is None:
+            raise ValueError(
+                f"No folder '{spec}' in account '{self.account.name}'. "
+                f"Available: {', '.join(sorted(f[0] for f in folders))}"
+            )
+        if "\\Noselect" in match[1] or "\\NonExistent" in match[1]:
+            raise ValueError(f"Folder '{match[0]}' cannot hold messages")
+        return match
+
+    @staticmethod
+    def _norm_mid(value: str | None) -> str | None:
+        if not value:
+            return None
+        value = value.strip()
+        if not value:
+            return None
+        return value if value.startswith("<") else f"<{value}>"
+
+    def _uid_by_message_id(self, message_id: str) -> list[int]:
+        return sorted(self.client.search(["HEADER", "Message-ID", message_id]))
+
+    def move_message(
+        self,
+        source: str,
+        uid: int,
+        dest: str,
+        message_id: str | None = None,
+        uidvalidity: int | None = None,
+    ) -> dict:
+        """Move one message from ``source`` to ``dest``.
+
+        The UID comes from the index, so it is checked before anything is
+        written: the folder's UIDVALIDITY must still match and the message
+        at that UID must carry the expected ``Message-ID`` header. If not,
+        the message is looked up by ``Message-ID`` instead; if that is not
+        unique, nothing is moved. Uses UID MOVE (RFC 6851) when available,
+        else UID COPY + STORE \\Deleted + UID EXPUNGE (UIDPLUS required, so
+        no other \\Deleted message is expunged with it).
+
+        Returns ``{"uid", "new_uid", "message_id"}``; ``new_uid`` is None if
+        the server did not report it and it could not be found by header.
+        """
+        has_move = self.client.has_capability("MOVE")
+        if not has_move and not self.client.has_capability("UIDPLUS"):
+            raise ValueError(
+                "IMAP server supports neither MOVE nor UIDPLUS; refusing to move"
+            )
+        wanted = self._norm_mid(message_id)
+        meta = self.client.select_folder(source, readonly=False)
+        uid_ok = uidvalidity is None or meta.get(b"UIDVALIDITY") == uidvalidity
+        if uid_ok:
+            resp = self.client.fetch([uid], ["BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)]"])
+            item = resp.get(uid)
+            if item is None:
+                uid_ok = False
+            elif wanted is not None:
+                header = next(
+                    (v for k, v in item.items()
+                     if isinstance(k, bytes) and k.startswith(b"BODY[HEADER")),
+                    b"",
+                )
+                found = self._norm_mid(
+                    email.message_from_bytes(header or b"").get("Message-ID")
+                )
+                uid_ok = found == wanted
+        if not uid_ok:
+            if wanted is None:
+                raise ValueError(
+                    f"UID {uid} is no longer valid in '{source}' and the message has "
+                    "no Message-ID to look it up; not moved (re-sync and retry)"
+                )
+            candidates = self._uid_by_message_id(wanted)
+            if not candidates:
+                raise ValueError(
+                    f"Message {wanted} is no longer in '{source}' (moved or deleted?)"
+                )
+            if len(candidates) > 1:
+                raise ValueError(
+                    f"Message-ID {wanted} is ambiguous in '{source}' (UIDs {candidates}); not moved"
+                )
+            uid = candidates[0]
+
+        if has_move:
+            resp = self.client.move([uid], dest)
+        else:
+            resp = self.client.copy([uid], dest)
+            self.client.add_flags([uid], [b"\\Deleted"])
+            self.client.expunge([uid])  # UID EXPUNGE (UIDPLUS)
+
+        new_uid = None
+        text = resp.decode(errors="replace") if isinstance(resp, bytes) else str(resp or "")
+        m = re.search(r"COPYUID \d+ (\S+) (\S+)", text)
+        if m and m.group(2).isdigit():
+            new_uid = int(m.group(2))
+        if new_uid is None and wanted is not None:
+            self.client.select_folder(dest, readonly=True)
+            found = self._uid_by_message_id(wanted)
+            new_uid = found[-1] if found else None
+        return {"uid": uid, "new_uid": new_uid, "message_id": wanted}

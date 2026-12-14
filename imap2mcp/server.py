@@ -1,12 +1,13 @@
 """MCP server exposing search/read tools over the local index, plus drafts.
 
 Search and reads are served from the SQLite/FTS index (fast, offline);
-``list_mailboxes`` and ``list_drafts`` query IMAP live. ``create_draft`` and
-``delete_draft`` are the only tools that write to IMAP: the first APPENDs a
-draft (optionally with attachments re-fetched from IMAP or Paperless) to the
-account's drafts folder, the second removes a message from that folder, but
-only if it is flagged as a draft — mail can never be sent from here (there is
-no SMTP in this project). The optional
+``list_mailboxes`` and ``list_drafts`` query IMAP live. Three tools write to
+IMAP: ``create_draft`` APPENDs a draft (optionally with attachments
+re-fetched from IMAP or Paperless) to the account's drafts folder,
+``delete_draft`` removes a message from that folder, but only if it is
+flagged as a draft, and ``move_email`` moves indexed messages to another
+folder (e.g. the archive) — it never deletes. Mail can never be sent from
+here (there is no SMTP in this project). The optional
 ``send_attachment_to_paperless`` re-fetches an attachment read-only and posts
 it to Paperless-ngx; it never changes the mailbox. Transport is streamable
 HTTP so the client may run on a different machine than this server.
@@ -381,6 +382,132 @@ def build_app(config: Config, db: Database, sync: SyncWorker) -> FastMCP:
             "Draft deleted: account=%s folder=%s uid=%s", account, folder, deleted["uid"]
         )
         return {"account": account, "folder": folder, "deleted": True, **deleted}
+
+    @mcp.tool()
+    async def move_email(message_ids: list[int], folder: str) -> dict:
+        """Move indexed messages to another folder of the same account.
+
+        ``message_ids`` are the index ids returned by ``search``,
+        ``list_recent`` or ``get_email`` (field ``id``), at most 100 per call;
+        they may span several accounts. ``folder`` is the target folder of
+        each message's account: an exact name such as ``Archive`` or
+        ``INBOX/Projects`` (case-insensitive if unambiguous), or a
+        SPECIAL-USE flag such as ``\\Archive`` or ``\\Junk``. Moving into the
+        drafts folder is refused, and so is moving out of Gmail's All-Mail
+        folder (Gmail uses labels). Nothing is deleted; every message keeps
+        its index id, which now points to the new folder.
+
+        Returns ``moved`` (id, account, from, to, subject) and ``failed``
+        (id, error) — one failing message does not stop the others.
+        """
+        if not message_ids:
+            raise ValueError("Pass at least one message id")
+        ids = list(dict.fromkeys(int(i) for i in message_ids))
+        if len(ids) > 100:
+            raise ValueError("At most 100 messages per call")
+        return await anyio.to_thread.run_sync(lambda: _move_emails(ids, folder))
+
+    def _move_emails(ids: list[int], folder: str) -> dict:
+        placeholders = ",".join("?" * len(ids))
+        rows = {
+            r["id"]: r
+            for r in _rows(
+                "SELECT m.id, m.account, m.folder, m.uid, m.message_id, m.subject, "
+                "s.uidvalidity FROM messages m LEFT JOIN sync_state s "
+                "ON s.account = m.account AND s.folder = m.folder "
+                f"WHERE m.id IN ({placeholders})",
+                tuple(ids),
+            )
+        }
+        moved: list[dict] = []
+        failed: list[dict] = [
+            {"id": i, "error": "Unknown message id"} for i in ids if i not in rows
+        ]
+        by_account: dict[str, list[dict]] = {}
+        for i in ids:
+            if i in rows:
+                by_account.setdefault(rows[i]["account"], []).append(rows[i])
+
+        for account, items in by_account.items():
+            acc = config.account(account)
+            if acc is None:
+                failed += [{"id": r["id"], "error": f"Unknown account '{account}'"} for r in items]
+                continue
+            try:
+                conn_ctx = ImapConnection(acc)
+                conn = conn_ctx.__enter__()
+            except Exception as exc:  # noqa: BLE001
+                failed += [{"id": r["id"], "error": f"IMAP login failed: {exc}"} for r in items]
+                continue
+            try:
+                try:
+                    dest, dest_flags = conn.resolve_folder(folder)
+                    flags_by_name = dict(conn.list_folders_with_flags())
+                except ValueError as exc:
+                    failed += [{"id": r["id"], "error": str(exc)} for r in items]
+                    continue
+                if "\\Drafts" in dest_flags:
+                    failed += [
+                        {"id": r["id"], "error": "Moving into the drafts folder is not allowed"}
+                        for r in items
+                    ]
+                    continue
+                for r in items:
+                    src = r["folder"]
+                    if src == dest:
+                        failed.append({"id": r["id"], "error": f"Already in '{dest}'"})
+                        continue
+                    if "\\All" in flags_by_name.get(src, set()):
+                        failed.append({
+                            "id": r["id"],
+                            "error": "Message is indexed from Gmail's All-Mail folder; "
+                                     "Gmail uses labels, moving is not supported there",
+                        })
+                        continue
+                    try:
+                        res = conn.move_message(
+                            src, r["uid"], dest,
+                            message_id=r["message_id"], uidvalidity=r["uidvalidity"],
+                        )
+                    except Exception as exc:  # noqa: BLE001
+                        failed.append({"id": r["id"], "error": str(exc)})
+                        continue
+                    _reindex_moved(r, dest, res["new_uid"])
+                    logger.info(
+                        "Moved: account=%s id=%s %s -> %s", account, r["id"], src, dest
+                    )
+                    moved.append({
+                        "id": r["id"], "account": account, "from": src, "to": dest,
+                        "subject": r["subject"],
+                    })
+            finally:
+                conn_ctx.__exit__(None, None, None)
+        return {"moved": moved, "failed": failed}
+
+    def _reindex_moved(row: dict, dest: str, new_uid: int | None) -> None:
+        """Point the index row at the message's new place.
+
+        The sync worker never notices moves, so the old row would turn into a
+        ghost. Keep the row (same id, attachments, FTS) and update folder and
+        UID. If the new UID is unknown, a negative placeholder keeps it out of
+        the way; should the sync have indexed the copy already, the old row is
+        dropped instead of duplicated.
+        """
+        with db.connect() as conn:
+            if new_uid is not None:
+                dup = conn.execute(
+                    "SELECT id FROM messages WHERE account=? AND folder=? AND uid=?",
+                    (row["account"], dest, new_uid),
+                ).fetchone()
+                if dup is not None:
+                    conn.execute("DELETE FROM messages WHERE id = ?", (row["id"],))
+                    conn.commit()
+                    return
+            conn.execute(
+                "UPDATE messages SET folder = ?, uid = ? WHERE id = ?",
+                (dest, new_uid if new_uid is not None else -row["id"], row["id"]),
+            )
+            conn.commit()
 
     @mcp.tool()
     def sync_status() -> dict:

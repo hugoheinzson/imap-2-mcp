@@ -73,7 +73,7 @@ Search (over the FTS5 index):
 Status:
 - `sync_status` — last sync time and indexed message count per account
 
-Drafts (the only writing tools):
+Drafts (writing tools, see also `move_email` below):
 - `create_draft` — build an RFC 5322 draft (plain text; optionally threaded
   as a reply to an indexed message via `In-Reply-To`/`References`) and store
   it in the account's drafts folder via IMAP APPEND with the `\Draft` flag.
@@ -97,6 +97,21 @@ Drafts (the only writing tools):
   removed with `STORE \Deleted` + `UID EXPUNGE` (servers without UIDPLUS are
   refused, so no other `\Deleted` message can be swept away). The draft is
   gone, not moved to the trash; its index rows are dropped as well.
+
+Moving:
+- `move_email` — move indexed messages (index ids, max 100 per call, any
+  mix of accounts) to a folder of their account, given by exact name,
+  unambiguous case-insensitive name or SPECIAL-USE flag (`\Archive`,
+  `\Junk`, `\Trash`, …). Before writing, the recorded UID is checked: the
+  folder's UIDVALIDITY must match the sync state and the message must carry
+  the indexed `Message-ID`; otherwise it is looked up by `Message-ID` and
+  nothing is moved unless exactly one match exists. Uses `UID MOVE`
+  (RFC 6851), else `UID COPY` + `STORE \Deleted` + `UID EXPUNGE` (UIDPLUS
+  required). Refused: target = drafts folder, target = current folder,
+  messages indexed from Gmail's All-Mail folder (labels, not folders). The
+  index row keeps its id and follows the message (new folder + UID, found via
+  `COPYUID` or a header search), since the sync worker never sees moves.
+  Per-message results: `moved` / `failed`.
 
 Archiving (optional, only registered when Paperless is configured):
 - `send_attachment_to_paperless` — the index stores attachment text only, so
@@ -148,11 +163,12 @@ Via environment variables (no secrets in the repo):
 
 ## Security
 
-- **Read-only against existing mail** — no moving or flag changes on
-  ordinary mail, and no SMTP. The only write operations are the IMAP APPEND
-  behind `create_draft` (adds a new message to the drafts folder) and the
-  fenced `delete_draft` (removes a `\Draft`-flagged message from the drafts
-  folder, nothing else).
+- **No deleting or flag changes on ordinary mail**, and no SMTP. The write
+  operations are the IMAP APPEND behind `create_draft` (adds a new message
+  to the drafts folder), the fenced `delete_draft` (removes a
+  `\Draft`-flagged message from the drafts folder, nothing else) and
+  `move_email` (moves messages between folders of the same account; never
+  into the drafts folder, never deletes).
 - Credentials live only in the local environment, never in the repo.
 - Without `API_TOKEN` the endpoint is unauthenticated and must stay on a
   trusted network; set `API_TOKEN` before exposing it more widely.
