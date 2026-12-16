@@ -125,6 +125,16 @@ Moving:
   Nothing to change (already archived, already labelled) is reported as
   `failed` without writing. Gmail results carry `gmail` (action, labels
   added/removed, labels afterwards).
+- Gmail labels in the index: column `messages.labels` (JSON array, NULL for
+  non-Gmail accounts). Each sync run re-reads `X-GM-LABELS` for every
+  message of a Gmail folder (labels change without new UIDs) and writes only
+  changed rows; `move_email` updates it at once. `list_recent` / `search`
+  filter with `label` (case-insensitive, leading `\` optional, `INBOX` /
+  `Posteingang` = `\Inbox`). Index rows whose UID no longer exists on the
+  server are dropped in the same pass, unless the server returned no UIDs
+  or more than 20 % of the folder would go (logged instead). Existing
+  indexes are migrated on start (column added, FTS update trigger narrowed
+  to the text columns).
 
 Archiving (optional, only registered when Paperless is configured):
 - `send_attachment_to_paperless` — the index stores attachment text only, so

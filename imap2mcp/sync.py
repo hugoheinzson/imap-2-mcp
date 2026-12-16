@@ -7,6 +7,7 @@ local SQLite/FTS index. Reading is strictly read-only on the IMAP side.
 
 from __future__ import annotations
 
+import json
 import logging
 import threading
 import time
@@ -60,11 +61,69 @@ class SyncWorker:
 
     def _sync_account(self, account: Account) -> None:
         with ImapConnection(account) as conn:
+            gmail = conn.is_gmail()
             for folder in self._select_folders(account, conn.list_folders_with_flags()):
                 try:
                     self._sync_folder(conn, account, folder)
+                    if gmail:
+                        self._sync_labels(conn, account, folder)
                 except Exception:  # noqa: BLE001
                     logger.exception("Sync failed for folder %s/%s", account.name, folder)
+
+    def _sync_labels(self, conn: ImapConnection, account: Account, folder: str) -> None:
+        """Store each indexed message's Gmail labels (JSON array).
+
+        Labels change without new UIDs (archiving, labelling in the web UI),
+        so they are re-read for the whole folder on every run — one FETCH of
+        ``X-GM-LABELS`` — and only rows whose labels changed are written.
+
+        The same pass sees which indexed messages no longer exist (deleted
+        in Gmail; the incremental sync never notices that) and drops their
+        index rows — unless the server returned nothing or more than a fifth
+        of the folder would go, which looks like a glitch, not deletions.
+        """
+        conn.examine(folder)
+        live = conn.gmail_folder_labels()
+        with self.db.connect() as db:
+            stored = {
+                r["uid"]: r["labels"]
+                for r in db.execute(
+                    "SELECT uid, labels FROM messages WHERE account=? AND folder=?",
+                    (account.name, folder),
+                )
+            }
+            gone = [u for u in stored if u > 0 and u not in live]
+            if gone and live and len(gone) <= len(stored) // 5:
+                db.executemany(
+                    "DELETE FROM messages WHERE account=? AND folder=? AND uid=?",
+                    [(account.name, folder, u) for u in gone],
+                )
+                db.commit()
+                logger.info(
+                    "Dropped %d index rows of messages deleted in %s/%s",
+                    len(gone), account.name, folder,
+                )
+            elif gone:
+                logger.warning(
+                    "%d of %d indexed messages missing in %s/%s; not pruning",
+                    len(gone), len(stored), account.name, folder,
+                )
+            changed = [
+                (json.dumps(labels, ensure_ascii=False), account.name, folder, uid)
+                for uid, labels in live.items()
+                if uid in stored
+                and stored[uid] != json.dumps(labels, ensure_ascii=False)
+            ]
+            if changed:
+                db.executemany(
+                    "UPDATE messages SET labels=? WHERE account=? AND folder=? AND uid=?",
+                    changed,
+                )
+                db.commit()
+                logger.info(
+                    "Updated Gmail labels of %d messages in %s/%s",
+                    len(changed), account.name, folder,
+                )
 
     def _select_folders(
         self, account: Account, folders: list[tuple[str, set[str]]]

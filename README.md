@@ -42,6 +42,12 @@ See [`SPEC.md`](./SPEC.md) for the full design and rationale.
   of that name) removes the Inbox label, `INBOX` restores it, a label name
   adds that label and removes the Inbox label (Gmail's "Move to"); Trash and
   Spam are real moves; Sent/Starred/Important are refused.
+- Gmail labels: Gmail accounts are indexed from All Mail, so the index keeps
+  each message's labels (refreshed on every sync run, one `X-GM-LABELS`
+  fetch). `list_recent` and `search` take `label` (`INBOX` = the Gmail Inbox,
+  or any label name, case-insensitive); Gmail results carry `labels`. The
+  same pass drops index rows of messages deleted in Gmail (not if the server
+  returns nothing or more than a fifth would go).
 - Optional Paperless-ngx hand-off (`send_attachment_to_paperless`): re-fetch
   an attachment from IMAP and upload it straight to Paperless — the file
   never passes through the client. Enabled via `PAPERLESS_URL` +

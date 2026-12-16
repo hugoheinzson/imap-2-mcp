@@ -15,6 +15,7 @@ HTTP so the client may run on a different machine than this server.
 
 from __future__ import annotations
 
+import json
 import logging
 
 import anyio
@@ -60,6 +61,32 @@ def build_app(config: Config, db: Database, sync: SyncWorker) -> FastMCP:
         with db.connect() as conn:
             return [dict(r) for r in conn.execute(query, params).fetchall()]
 
+    def _labels_out(rows: list[dict]) -> list[dict]:
+        """Decode the Gmail ``labels`` column; drop it for other accounts."""
+        for r in rows:
+            if "labels" in r:
+                raw = r.pop("labels")
+                if raw is not None:
+                    r["labels"] = json.loads(raw)
+        return rows
+
+    def _label_clause(label: str, col: str = "labels") -> tuple[str, str]:
+        """WHERE fragment matching one Gmail label, case-insensitive.
+
+        The leading backslash of system labels is optional, and ``INBOX`` /
+        ``Posteingang`` mean ``\\Inbox``.
+        """
+        wanted = label.strip().lstrip("\\").lower()
+        if wanted in ("inbox", "posteingang"):
+            wanted = "inbox"
+        if not wanted:
+            raise ValueError("Label must not be empty")
+        return (
+            f"EXISTS (SELECT 1 FROM json_each({col}) "
+            "WHERE ulower(ltrim(json_each.value, '\\')) = ?)",
+            wanted,
+        )
+
     @mcp.tool()
     def list_mailboxes(account: str) -> list[str]:
         """List the IMAP folders/mailboxes of a configured account (live)."""
@@ -70,26 +97,41 @@ def build_app(config: Config, db: Database, sync: SyncWorker) -> FastMCP:
             return conn.list_folders()
 
     @mcp.tool()
-    def list_recent(account: str, folder: str | None = None, limit: int = 20) -> list[dict]:
-        """List the most recent indexed messages, newest first."""
+    def list_recent(
+        account: str,
+        folder: str | None = None,
+        limit: int = 20,
+        label: str | None = None,
+    ) -> list[dict]:
+        """List the most recent indexed messages, newest first.
+
+        Gmail accounts are indexed from All Mail, so ``folder`` does not tell
+        what is in the Inbox there; use ``label`` instead (``INBOX`` for the
+        Gmail Inbox, or any label name such as ``Belege``). Gmail messages
+        carry their ``labels``.
+        """
         clauses = ["account = ?"]
         params: list = [account]
         if folder:
             clauses.append("folder = ?")
             params.append(folder)
+        if label:
+            frag, value = _label_clause(label)
+            clauses.append(frag)
+            params.append(value)
         params.append(min(limit, 100))
-        return _rows(
+        return _labels_out(_rows(
             f"""SELECT id, account, folder, uid, from_addr, to_addr, subject,
-                       date, has_attach
+                       date, has_attach, labels
                 FROM messages WHERE {' AND '.join(clauses)}
                 ORDER BY date DESC LIMIT ?""",
             tuple(params),
-        )
+        ))
 
     @mcp.tool()
     def get_email(message_id: int) -> dict | None:
         """Get a single indexed message (incl. body and attachment metadata)."""
-        rows = _rows("SELECT * FROM messages WHERE id = ?", (message_id,))
+        rows = _labels_out(_rows("SELECT * FROM messages WHERE id = ?", (message_id,)))
         if not rows:
             return None
         msg = rows[0]
@@ -105,11 +147,11 @@ def build_app(config: Config, db: Database, sync: SyncWorker) -> FastMCP:
         """Get all indexed messages sharing the thread of the given message."""
         rows = _rows("SELECT thread_key FROM messages WHERE id = ?", (message_id,))
         if not rows or not rows[0]["thread_key"]:
-            return _rows("SELECT * FROM messages WHERE id = ?", (message_id,))
-        return _rows(
+            return _labels_out(_rows("SELECT * FROM messages WHERE id = ?", (message_id,)))
+        return _labels_out(_rows(
             "SELECT * FROM messages WHERE thread_key = ? ORDER BY date ASC",
             (rows[0]["thread_key"],),
-        )
+        ))
 
     @mcp.tool()
     def search(
@@ -117,12 +159,15 @@ def build_app(config: Config, db: Database, sync: SyncWorker) -> FastMCP:
         account: str | None = None,
         folder: str | None = None,
         limit: int = 20,
+        label: str | None = None,
     ) -> list[dict]:
         """Full-text search over subject, body, sender and attachment text.
 
         ``query`` uses SQLite FTS5 syntax (e.g. ``rechnung AND 2025``,
         ``"genaue phrase"``). Matches in message text and attachment text are
-        merged and ranked.
+        merged and ranked. ``label`` restricts to Gmail messages with that
+        label (``INBOX`` = in the Gmail Inbox); Gmail results carry their
+        ``labels``.
         """
         limit = min(limit, 100)
         clauses = ["m.id IN (SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?) "
@@ -136,14 +181,18 @@ def build_app(config: Config, db: Database, sync: SyncWorker) -> FastMCP:
         if folder:
             where.append("m.folder = ?")
             params.append(folder)
+        if label:
+            frag, value = _label_clause(label, "m.labels")
+            where.append(frag)
+            params.append(value)
         params.append(limit)
-        return _rows(
+        return _labels_out(_rows(
             f"""SELECT m.id, m.account, m.folder, m.uid, m.from_addr, m.to_addr,
-                       m.subject, m.date, m.has_attach
+                       m.subject, m.date, m.has_attach, m.labels
                 FROM messages m WHERE {' AND '.join(where)}
                 ORDER BY m.date DESC LIMIT ?""",
             tuple(params),
-        )
+        ))
 
     @mcp.tool()
     def search_attachments(query: str, limit: int = 20) -> list[dict]:
@@ -571,6 +620,7 @@ def build_app(config: Config, db: Database, sync: SyncWorker) -> FastMCP:
                         continue
                     if res["uid"] != r["uid"]:
                         _reindex_moved(r, src, res["uid"])
+                    _store_labels(r["id"], res["labels_after"])
                     entry = {
                         "id": r["id"], "account": account, "from": src,
                         "to": target["dest"], "subject": r["subject"],
@@ -596,6 +646,9 @@ def build_app(config: Config, db: Database, sync: SyncWorker) -> FastMCP:
                         locate_in=locate_in,
                     )
                     _reindex_moved(r, locate_in or target["dest"], res["new_uid"])
+                    # Labels of a message in Trash/Spam are not tracked; the
+                    # sync re-reads them once it is back in All Mail.
+                    _store_labels(r["id"], None)
                     entry = {
                         "id": r["id"], "account": account, "from": src,
                         "to": target["dest"], "subject": r["subject"],
@@ -610,6 +663,15 @@ def build_app(config: Config, db: Database, sync: SyncWorker) -> FastMCP:
             )
             moved.append(entry)
         return moved, failed
+
+    def _store_labels(row_id: int, labels: list[str] | None) -> None:
+        with db.connect() as conn:
+            conn.execute(
+                "UPDATE messages SET labels = ? WHERE id = ?",
+                (json.dumps(sorted(labels), ensure_ascii=False)
+                 if labels is not None else None, row_id),
+            )
+            conn.commit()
 
     def _reindex_moved(row: dict, dest: str, new_uid: int | None) -> None:
         """Point the index row at the message's new place.

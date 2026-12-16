@@ -481,6 +481,16 @@ class ImapConnection:
     def _labels(raw) -> set[str]:
         return {x.decode() if isinstance(x, bytes) else str(x) for x in (raw or ())}
 
+    def gmail_folder_labels(self) -> dict[int, list[str]]:
+        """Labels of every message in the currently examined folder (Gmail)."""
+        uids = sorted(self.client.search(["ALL"]))
+        out: dict[int, list[str]] = {}
+        for i in range(0, len(uids), 1000):
+            resp = self.client.fetch(uids[i:i + 1000], ["X-GM-LABELS"])
+            for uid, item in resp.items():
+                out[uid] = sorted(self._labels(item.get(b"X-GM-LABELS")))
+        return out
+
     def gmail_relabel(
         self,
         source: str,
