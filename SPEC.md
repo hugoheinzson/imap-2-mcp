@@ -107,11 +107,24 @@ Moving:
   the indexed `Message-ID`; otherwise it is looked up by `Message-ID` and
   nothing is moved unless exactly one match exists. Uses `UID MOVE`
   (RFC 6851), else `UID COPY` + `STORE \Deleted` + `UID EXPUNGE` (UIDPLUS
-  required). Refused: target = drafts folder, target = current folder,
-  messages indexed from Gmail's All-Mail folder (labels, not folders). The
+  required). Refused: target = drafts folder, target = current folder. The
   index row keeps its id and follows the message (new folder + UID, found via
   `COPYUID` or a header search), since the sync worker never sees moves.
   Per-message results: `moved` / `failed`.
+- Gmail accounts (capability `X-GM-EXT-1`, indexed from All Mail) have
+  labels, not folders, so `move_email` changes labels via `STORE
+  X-GM-LABELS` on the All-Mail copy (same UID verification first; the
+  message keeps its place and UID):
+  - `\Archive`, the All-Mail folder, or `Archiv`/`Archive`/`All Mail`/
+    `Alle Nachrichten` when no label of that name exists → remove `\Inbox`
+  - `INBOX` → add `\Inbox`
+  - any other label → add it and remove `\Inbox` (Gmail's "Move to")
+  - `\Trash` / `\Junk` → real `UID MOVE`; moving such a message out again
+    re-locates it in All Mail, where the sync indexes it
+  - Drafts, Sent, Starred (`\Flagged`), Important → refused
+  Nothing to change (already archived, already labelled) is reported as
+  `failed` without writing. Gmail results carry `gmail` (action, labels
+  added/removed, labels afterwards).
 
 Archiving (optional, only registered when Paperless is configured):
 - `send_attachment_to_paperless` — the index stores attachment text only, so
@@ -167,8 +180,8 @@ Via environment variables (no secrets in the repo):
   operations are the IMAP APPEND behind `create_draft` (adds a new message
   to the drafts folder), the fenced `delete_draft` (removes a
   `\Draft`-flagged message from the drafts folder, nothing else) and
-  `move_email` (moves messages between folders of the same account; never
-  into the drafts folder, never deletes).
+  `move_email` (moves messages between folders of the same account, or on
+  Gmail changes their labels; never into the drafts folder, never deletes).
 - Credentials live only in the local environment, never in the repo.
 - Without `API_TOKEN` the endpoint is unauthenticated and must stay on a
   trusted network; set `API_TOKEN` before exposing it more widely.

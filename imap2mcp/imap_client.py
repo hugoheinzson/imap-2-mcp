@@ -371,32 +371,23 @@ class ImapConnection:
     def _uid_by_message_id(self, message_id: str) -> list[int]:
         return sorted(self.client.search(["HEADER", "Message-ID", message_id]))
 
-    def move_message(
+    def _locate(
         self,
         source: str,
         uid: int,
-        dest: str,
-        message_id: str | None = None,
-        uidvalidity: int | None = None,
-    ) -> dict:
-        """Move one message from ``source`` to ``dest``.
+        message_id: str | None,
+        uidvalidity: int | None,
+    ) -> tuple[int, str | None]:
+        """SELECT ``source`` read-write and confirm which UID to write to.
 
         The UID comes from the index, so it is checked before anything is
         written: the folder's UIDVALIDITY must still match and the message
         at that UID must carry the expected ``Message-ID`` header. If not,
         the message is looked up by ``Message-ID`` instead; if that is not
-        unique, nothing is moved. Uses UID MOVE (RFC 6851) when available,
-        else UID COPY + STORE \\Deleted + UID EXPUNGE (UIDPLUS required, so
-        no other \\Deleted message is expunged with it).
+        unique, a ValueError is raised and nothing is changed.
 
-        Returns ``{"uid", "new_uid", "message_id"}``; ``new_uid`` is None if
-        the server did not report it and it could not be found by header.
+        Returns ``(uid, normalised Message-ID)``.
         """
-        has_move = self.client.has_capability("MOVE")
-        if not has_move and not self.client.has_capability("UIDPLUS"):
-            raise ValueError(
-                "IMAP server supports neither MOVE nor UIDPLUS; refusing to move"
-            )
         wanted = self._norm_mid(message_id)
         meta = self.client.select_folder(source, readonly=False)
         uid_ok = uidvalidity is None or meta.get(b"UIDVALIDITY") == uidvalidity
@@ -432,6 +423,37 @@ class ImapConnection:
                 )
             uid = candidates[0]
 
+        return uid, wanted
+
+    def move_message(
+        self,
+        source: str,
+        uid: int,
+        dest: str,
+        message_id: str | None = None,
+        uidvalidity: int | None = None,
+        locate_in: str | None = None,
+    ) -> dict:
+        """Move one message from ``source`` to ``dest``.
+
+        ``locate_in`` names the folder in which to look up the message's new
+        UID instead of ``dest`` (Gmail: a message moved out of the trash is
+        indexed from All Mail, not from the label it was moved to).
+
+        The UID is verified first (see ``_locate``). Uses UID MOVE (RFC 6851)
+        when available, else UID COPY + STORE \\Deleted + UID EXPUNGE (UIDPLUS required, so
+        no other \\Deleted message is expunged with it).
+
+        Returns ``{"uid", "new_uid", "message_id"}``; ``new_uid`` is None if
+        the server did not report it and it could not be found by header.
+        """
+        has_move = self.client.has_capability("MOVE")
+        if not has_move and not self.client.has_capability("UIDPLUS"):
+            raise ValueError(
+                "IMAP server supports neither MOVE nor UIDPLUS; refusing to move"
+            )
+        uid, wanted = self._locate(source, uid, message_id, uidvalidity)
+
         if has_move:
             resp = self.client.move([uid], dest)
         else:
@@ -442,10 +464,64 @@ class ImapConnection:
         new_uid = None
         text = resp.decode(errors="replace") if isinstance(resp, bytes) else str(resp or "")
         m = re.search(r"COPYUID \d+ (\S+) (\S+)", text)
-        if m and m.group(2).isdigit():
+        if locate_in is None and m and m.group(2).isdigit():
             new_uid = int(m.group(2))
         if new_uid is None and wanted is not None:
-            self.client.select_folder(dest, readonly=True)
+            self.client.select_folder(locate_in or dest, readonly=True)
             found = self._uid_by_message_id(wanted)
             new_uid = found[-1] if found else None
         return {"uid": uid, "new_uid": new_uid, "message_id": wanted}
+
+    # --- Gmail labels -------------------------------------------------------
+
+    def is_gmail(self) -> bool:
+        return self.client.has_capability("X-GM-EXT-1")
+
+    @staticmethod
+    def _labels(raw) -> set[str]:
+        return {x.decode() if isinstance(x, bytes) else str(x) for x in (raw or ())}
+
+    def gmail_relabel(
+        self,
+        source: str,
+        uid: int,
+        add: tuple[str, ...] = (),
+        remove: tuple[str, ...] = (),
+        message_id: str | None = None,
+        uidvalidity: int | None = None,
+    ) -> dict:
+        """Change the Gmail labels of one message (X-GM-LABELS STORE).
+
+        Gmail has no folders, only labels: archiving means removing the
+        ``\\Inbox`` label, "moving" to a label means adding it and removing
+        ``\\Inbox``. The message itself stays where it is (in All Mail, with
+        the same UID); nothing is copied or deleted. The UID is verified
+        first (see ``_locate``).
+
+        Labels already present (or already absent) are left alone; with
+        nothing to change no STORE is sent and ``changed`` is False.
+
+        Returns ``{"uid", "message_id", "changed", "labels_before",
+        "labels_after"}``.
+        """
+        if not self.is_gmail():
+            raise ValueError("Labels are a Gmail feature (X-GM-EXT-1 missing)")
+        uid, wanted = self._locate(source, uid, message_id, uidvalidity)
+        before = self._labels(self.client.get_gmail_labels([uid]).get(uid))
+        to_add = [lb for lb in add if lb not in before]
+        to_remove = [lb for lb in remove if lb in before]
+        if to_add:
+            self.client.add_gmail_labels([uid], to_add, silent=True)
+        if to_remove:
+            self.client.remove_gmail_labels([uid], to_remove, silent=True)
+        after = (
+            self._labels(self.client.get_gmail_labels([uid]).get(uid))
+            if to_add or to_remove else before
+        )
+        return {
+            "uid": uid,
+            "message_id": wanted,
+            "changed": bool(to_add or to_remove),
+            "labels_before": sorted(before),
+            "labels_after": sorted(after),
+        }

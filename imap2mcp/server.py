@@ -6,7 +6,7 @@ IMAP: ``create_draft`` APPENDs a draft (optionally with attachments
 re-fetched from IMAP or Paperless) to the account's drafts folder,
 ``delete_draft`` removes a message from that folder, but only if it is
 flagged as a draft, and ``move_email`` moves indexed messages to another
-folder (e.g. the archive) — it never deletes. Mail can never be sent from
+folder (e.g. the archive; on Gmail it changes labels) — it never deletes. Mail can never be sent from
 here (there is no SMTP in this project). The optional
 ``send_attachment_to_paperless`` re-fetches an attachment read-only and posts
 it to Paperless-ngx; it never changes the mailbox. Transport is streamable
@@ -393,9 +393,17 @@ def build_app(config: Config, db: Database, sync: SyncWorker) -> FastMCP:
         each message's account: an exact name such as ``Archive`` or
         ``INBOX/Projects`` (case-insensitive if unambiguous), or a
         SPECIAL-USE flag such as ``\\Archive`` or ``\\Junk``. Moving into the
-        drafts folder is refused, and so is moving out of Gmail's All-Mail
-        folder (Gmail uses labels). Nothing is deleted; every message keeps
+        drafts folder is refused. Nothing is deleted; every message keeps
         its index id, which now points to the new folder.
+
+        Gmail accounts work with labels instead: ``\\Archive`` (or
+        ``Archiv``/``Archive`` when no label of that name exists, or the
+        All-Mail folder) archives, i.e. removes the Inbox label; ``INBOX``
+        puts a message back into the Inbox; a label name such as ``Belege``
+        adds that label and removes the Inbox label (like Gmail's "Move
+        to"); ``\\Trash`` / ``\\Junk`` really move. Sent, Starred and
+        Important are refused. Gmail results carry a ``gmail`` field with
+        the action and the labels afterwards.
 
         Returns ``moved`` (id, account, from, to, subject) and ``failed``
         (id, error) — one failing message does not stop the others.
@@ -441,8 +449,15 @@ def build_app(config: Config, db: Database, sync: SyncWorker) -> FastMCP:
                 continue
             try:
                 try:
-                    dest, dest_flags = conn.resolve_folder(folder)
                     flags_by_name = dict(conn.list_folders_with_flags())
+                    if conn.is_gmail():
+                        moved_g, failed_g = _move_gmail(
+                            conn, account, items, folder, flags_by_name
+                        )
+                        moved += moved_g
+                        failed += failed_g
+                        continue
+                    dest, dest_flags = conn.resolve_folder(folder)
                 except ValueError as exc:
                     failed += [{"id": r["id"], "error": str(exc)} for r in items]
                     continue
@@ -456,13 +471,6 @@ def build_app(config: Config, db: Database, sync: SyncWorker) -> FastMCP:
                     src = r["folder"]
                     if src == dest:
                         failed.append({"id": r["id"], "error": f"Already in '{dest}'"})
-                        continue
-                    if "\\All" in flags_by_name.get(src, set()):
-                        failed.append({
-                            "id": r["id"],
-                            "error": "Message is indexed from Gmail's All-Mail folder; "
-                                     "Gmail uses labels, moving is not supported there",
-                        })
                         continue
                     try:
                         res = conn.move_message(
@@ -483,6 +491,125 @@ def build_app(config: Config, db: Database, sync: SyncWorker) -> FastMCP:
             finally:
                 conn_ctx.__exit__(None, None, None)
         return {"moved": moved, "failed": failed}
+
+    _GMAIL_ARCHIVE_NAMES = {"archiv", "archive", "all mail", "alle nachrichten"}
+    _GMAIL_REFUSED = {
+        "\\Drafts": "Moving into the drafts folder is not allowed",
+        "\\Sent": "'Sent' is a Gmail system label; not supported",
+        "\\Flagged": "'Starred' is a Gmail system label; not supported",
+        "\\Important": "'Important' is a Gmail system label; not supported",
+    }
+
+    def _gmail_target(conn: ImapConnection, folder: str, flags_by_name: dict) -> dict:
+        """Translate a move target into Gmail terms.
+
+        Returns ``{"kind", "dest", "add", "remove", "label"}``: kind
+        ``archive`` (drop ``\\Inbox``), ``inbox`` (add ``\\Inbox``), ``label``
+        (add the label, drop ``\\Inbox`` — Gmail's own "Move to") or ``move``
+        (a real IMAP move, for Trash and Spam). ``dest`` is the folder the
+        message is reached through afterwards.
+        """
+        all_mail = next(
+            (n for n, f in flags_by_name.items() if "\\All" in f), None
+        )
+        archive = {"kind": "archive", "dest": all_mail, "add": (),
+                   "remove": ("\\Inbox",), "label": None}
+        spec = folder.strip()
+        if spec.lower() == "\\archive" and all_mail:
+            return archive
+        try:
+            name, flags = conn.resolve_folder(spec)
+        except ValueError:
+            if spec.lower() in _GMAIL_ARCHIVE_NAMES and all_mail:
+                return archive
+            raise
+        for flag, msg in _GMAIL_REFUSED.items():
+            if flag in flags:
+                raise ValueError(msg)
+        if "\\All" in flags:
+            return archive
+        if "\\Trash" in flags or "\\Junk" in flags:
+            return {"kind": "move", "dest": name, "add": (), "remove": (), "label": None}
+        if name.upper() == "INBOX":
+            return {"kind": "inbox", "dest": name, "add": ("\\Inbox",), "remove": (),
+                    "label": None}
+        return {"kind": "label", "dest": name, "add": (name,), "remove": ("\\Inbox",),
+                "label": name}
+
+    def _move_gmail(
+        conn: ImapConnection, account: str, items: list[dict], folder: str,
+        flags_by_name: dict,
+    ) -> tuple[list[dict], list[dict]]:
+        """Gmail: archive / label / restore by changing labels.
+
+        Messages indexed from All Mail keep their place and UID; only their
+        labels change. Trash and Spam are real moves. A message indexed from
+        anywhere else (the trash after an earlier move, or a label folder
+        an account indexes explicitly) is moved with UID MOVE, which Gmail
+        maps onto the same label changes.
+        """
+        target = _gmail_target(conn, folder, flags_by_name)
+        all_mail = next((n for n, f in flags_by_name.items() if "\\All" in f), None)
+        moved: list[dict] = []
+        failed: list[dict] = []
+        for r in items:
+            src = r["folder"]
+            src_is_all = "\\All" in flags_by_name.get(src, set())
+            try:
+                if src_is_all and target["kind"] != "move":
+                    res = conn.gmail_relabel(
+                        src, r["uid"], add=target["add"], remove=target["remove"],
+                        message_id=r["message_id"], uidvalidity=r["uidvalidity"],
+                    )
+                    if not res["changed"]:
+                        failed.append({"id": r["id"], "error": {
+                            "archive": "Already archived (not in the Inbox)",
+                            "inbox": "Already in the Inbox",
+                            "label": f"Already labelled '{target['label']}' "
+                                     "and not in the Inbox",
+                        }[target["kind"]]})
+                        continue
+                    if res["uid"] != r["uid"]:
+                        _reindex_moved(r, src, res["uid"])
+                    entry = {
+                        "id": r["id"], "account": account, "from": src,
+                        "to": target["dest"], "subject": r["subject"],
+                        "gmail": {
+                            "action": target["kind"],
+                            "added": [x for x in target["add"]
+                                      if x not in res["labels_before"]],
+                            "removed": [x for x in target["remove"]
+                                        if x in res["labels_before"]],
+                            "labels": res["labels_after"],
+                        },
+                    }
+                else:
+                    if src == target["dest"]:
+                        failed.append({"id": r["id"], "error": f"Already in '{src}'"})
+                        continue
+                    # Leaving Trash/Spam: Gmail puts the message back into
+                    # All Mail, which is where the sync indexes it from.
+                    locate_in = all_mail if target["kind"] != "move" else None
+                    res = conn.move_message(
+                        src, r["uid"], target["dest"],
+                        message_id=r["message_id"], uidvalidity=r["uidvalidity"],
+                        locate_in=locate_in,
+                    )
+                    _reindex_moved(r, locate_in or target["dest"], res["new_uid"])
+                    entry = {
+                        "id": r["id"], "account": account, "from": src,
+                        "to": target["dest"], "subject": r["subject"],
+                        "gmail": {"action": target["kind"]},
+                    }
+            except Exception as exc:  # noqa: BLE001
+                failed.append({"id": r["id"], "error": str(exc)})
+                continue
+            logger.info(
+                "Gmail %s: account=%s id=%s %s -> %s",
+                target["kind"], account, r["id"], src, target["dest"],
+            )
+            moved.append(entry)
+        return moved, failed
 
     def _reindex_moved(row: dict, dest: str, new_uid: int | None) -> None:
         """Point the index row at the message's new place.

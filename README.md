@@ -38,6 +38,10 @@ See [`SPEC.md`](./SPEC.md) for the full design and rationale.
   (`\Archive`, `\Junk`, …). The UID is verified against UIDVALIDITY and the
   `Message-ID` header before anything is written; uses IMAP MOVE (or
   COPY + UID EXPUNGE). The index row follows the message, so ids stay valid.
+  Gmail works with labels: `\Archive` (or `Archiv`/`Archive` without a label
+  of that name) removes the Inbox label, `INBOX` restores it, a label name
+  adds that label and removes the Inbox label (Gmail's "Move to"); Trash and
+  Spam are real moves; Sent/Starred/Important are refused.
 - Optional Paperless-ngx hand-off (`send_attachment_to_paperless`): re-fetch
   an attachment from IMAP and upload it straight to Paperless — the file
   never passes through the client. Enabled via `PAPERLESS_URL` +
