@@ -13,7 +13,7 @@ services:
     ports:
       # Phase 1: expose only on the home network. Bind to a LAN interface or
       # keep behind your firewall; do NOT publish publicly without auth (Phase 2).
-      - "${HOST_PORT:-8000}:8000"
+      - "127.0.0.1:${HOST_PORT:-8000}:8000"  # nur localhost: Zugriff ausschließlich über tools-domi
     volumes:
       - index-data:/data
       # Files that create_draft may attach by path (read-only). Point
